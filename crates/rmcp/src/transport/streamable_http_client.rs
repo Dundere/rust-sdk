@@ -335,6 +335,17 @@ impl std::fmt::Debug for StreamableHttpPostResponse {
 }
 
 impl StreamableHttpPostResponse {
+    /// Give a JSON error the id of the request whose POST it answers. A server that
+    /// rejects a request before reading its id omits the id, sends null, or makes one
+    /// up (the Python SDK sends `"server-error"`).
+    fn correlate_error(&mut self, request_id: Option<&RequestId>) {
+        if let Self::Json(ServerJsonRpcMessage::Error(error), _) = self
+            && let Some(request_id) = request_id
+        {
+            error.id = Some(request_id.clone());
+        }
+    }
+
     pub async fn expect_initialized<E>(
         self,
     ) -> Result<(ServerJsonRpcMessage, Option<String>), StreamableHttpError<E>>
@@ -1006,9 +1017,18 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
             let Some(mut message) = message.transpose()? else {
                 break;
             };
-            // Handlers read the stream a request arrived on to route it.
-            if let ServerJsonRpcMessage::Request(request) = &mut message {
-                request.request.extensions_mut().insert(origin.clone());
+            match &mut message {
+                // Handlers read the stream a request arrived on to route it.
+                ServerJsonRpcMessage::Request(request) => {
+                    request.request.extensions_mut().insert(origin.clone());
+                }
+                // An error without an id on a request's own stream answers that request.
+                ServerJsonRpcMessage::Error(error) if error.id.is_none() => {
+                    if let InboundStreamOrigin::OutboundRequest(id) = &origin {
+                        error.id = Some(id.clone());
+                    }
+                }
+                _ => {}
             }
             let is_response = matches!(
                 message,
@@ -1221,6 +1241,10 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                 if matches!(&request.request, ClientRequest::InitializeRequest(_))
         );
         let mut saved_init_request = is_legacy_startup.then(|| startup_request.clone());
+        // `server/discover` rejections are classified in `legacy_discover_response`.
+        let init_request_id = saved_init_request
+            .as_ref()
+            .and_then(Self::client_request_id);
         let empty_tool_cache = HashMap::new();
         let (bootstrap_version, bootstrap_headers) = if is_legacy_startup {
             (ProtocolVersion::default(), config.custom_headers.clone())
@@ -1244,8 +1268,9 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
             )
             .await
         {
-            Ok(res) => {
+            Ok(mut res) => {
                 let _ = responder.send(Ok(()));
+                res.correlate_error(init_request_id.as_ref());
                 res.expect_initialized::<C::Error>().await.map_err(
                     WorkerQuitReason::fatal_context("process initialize response"),
                 )?
@@ -1654,8 +1679,9 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                             )
                             .await;
                         let response = match response {
-                            Ok(response) => {
+                            Ok(mut response) => {
                                 let _ = responder.send(Ok(()));
+                                response.correlate_error(request_id.as_ref());
                                 response
                             }
                             Err(error) => {
@@ -1772,10 +1798,13 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                     {
                         pending_stream_response_ids.remove(id);
                     }
-                    let Some(response) = response else {
+                    let Some(mut response) = response else {
                         let _ = send_request.responder.send(Ok(()));
                         continue;
                     };
+                    if let Ok(response) = &mut response {
+                        response.correlate_error(request_id.as_ref());
+                    }
                     if will_retry {
                         if recovery_posts.is_empty() {
                             recovery_deadline =
@@ -1802,15 +1831,7 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                             tracing::trace!("client message accepted");
                             Ok(())
                         }
-                        Ok(StreamableHttpPostResponse::Json(mut message, ..)) => {
-                            // A server that rejects a request before reading its id omits
-                            // the id or sends null. This is the reply to our own POST, so
-                            // the error belongs to the request that POST carried.
-                            if let ServerJsonRpcMessage::Error(error) = &mut message
-                                && error.id.is_none()
-                            {
-                                error.id = request_id;
-                            }
+                        Ok(StreamableHttpPostResponse::Json(message, ..)) => {
                             Self::forward_server_message(
                                 &mut context,
                                 message,
