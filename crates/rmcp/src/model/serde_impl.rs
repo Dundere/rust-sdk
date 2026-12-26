@@ -94,6 +94,15 @@ struct WithMeta<'a, P> {
     _rest: P,
 }
 
+/// [`WithMeta`] when at most one side holds a `_meta`, so there is nothing to merge.
+#[derive(Serialize)]
+struct Unmerged<'a, P> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    _meta: Option<&'a JsonObject>,
+    #[serde(flatten)]
+    _rest: &'a P,
+}
+
 impl<P: Serialize> Serialize for WithMeta<'_, P> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -108,6 +117,20 @@ impl<P: Serialize> Serialize for WithMeta<'_, P> {
         // Raw Value params (CustomRequest, CustomNotification) must be objects.
         if !rest_value.is_object() && !rest_value.is_null() {
             return Err(serde::ser::Error::custom("params must be an object"));
+        }
+
+        // `Value` sorts object keys and widens `f32`s, so send the params themselves
+        // unless their `_meta` has to be merged or dropped.
+        let unmerged = match rest_value.get("_meta") {
+            None => true,
+            Some(params_meta) => self._meta.is_none() && params_meta.is_object(),
+        };
+        if unmerged {
+            return Unmerged {
+                _meta: self._meta.as_deref(),
+                _rest: &self._rest,
+            }
+            .serialize(serializer);
         }
 
         // Extract _meta from the serialized params (if it's an object containing one)
@@ -545,12 +568,13 @@ impl<'de> Deserialize<'de> for CustomNotification {
 
 #[cfg(test)]
 mod test {
+    use rstest::rstest;
     use serde_json::json;
 
     use crate::model::{
-        CallToolRequest, CallToolRequestParams, CustomNotification, CustomRequest, Extensions,
-        InitializedNotification, ListToolsRequest, NotificationMetaObject, PingRequest,
-        RequestMetaObject,
+        CallToolRequest, CallToolRequestParams, CustomNotification, CustomRequest, ElicitRequest,
+        ElicitRequestParams, ElicitationSchema, Extensions, InitializedNotification,
+        ListToolsRequest, NotificationMetaObject, PingRequest, RequestMetaObject,
     };
 
     #[test]
@@ -702,6 +726,51 @@ mod test {
         let meta = value["params"]["_meta"].as_object().unwrap();
         assert_eq!(meta.get("shared_key").unwrap(), "from_extensions");
         assert_eq!(meta.get("params_only").unwrap(), "kept");
+    }
+
+    #[rstest]
+    #[case::no_meta(None, None)]
+    #[case::meta_in_params(Some("params"), None)]
+    #[case::meta_in_extensions(None, Some("extensions"))]
+    fn test_elicitation_request_keeps_property_order(
+        #[case] params_meta: Option<&str>,
+        #[case] extensions_meta: Option<&str>,
+    ) {
+        let meta = |source: &str| {
+            let mut meta = RequestMetaObject::new();
+            meta.insert("source".to_string(), json!(source));
+            meta
+        };
+        let mut schema = ElicitationSchema::builder()
+            .required_string("name")
+            .required_email("email")
+            .required_integer("age", 0, 150)
+            .build()
+            .unwrap();
+        schema.property_order = Some(["name", "email", "age"].map(String::from).to_vec());
+        let mut request = ElicitRequest::new(ElicitRequestParams::FormElicitationParams {
+            meta: params_meta.map(meta),
+            message: "Who are you?".to_string(),
+            requested_schema: schema,
+        });
+        if let Some(source) = extensions_meta {
+            request.extensions.insert(meta(source));
+        }
+
+        let raw = serde_json::to_string(&request).unwrap();
+
+        let position = |property: &str| raw.find(&format!("\"{property}\":{{")).unwrap();
+        assert!(
+            position("name") < position("email") && position("email") < position("age"),
+            "Expected the properties in the order name, email, age, got: {raw}"
+        );
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let expected_meta = params_meta.or(extensions_meta);
+        assert_eq!(value["params"]["_meta"]["source"], json!(expected_meta));
+        assert_eq!(
+            raw.matches("\"_meta\"").count(),
+            usize::from(expected_meta.is_some())
+        );
     }
 
     #[test]

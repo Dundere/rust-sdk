@@ -2163,3 +2163,49 @@ async fn test_undeclared_elicitation_mode_is_rejected() -> anyhow::Result<()> {
         })
         .await
 }
+
+/// Clients show the form fields in the order they arrive, so a request must keep
+/// `ElicitationSchema::property_order`.
+#[tokio::test(flavor = "current_thread")]
+async fn test_create_elicitation_sends_properties_in_order() -> anyhow::Result<()> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (server_transport, client_stream) = tokio::io::duplex(4096);
+            let server = serve_directly::<RoleServer, _, _, _, _>(
+                NoopServer,
+                server_transport,
+                Some(rmcp::ClientHandler::get_info(&FormOnlyClient::default())),
+            );
+            let mut requested_schema = ElicitationSchema::builder()
+                .required_string("name")
+                .required_email("email")
+                .required_integer("age", 0, 150)
+                .build()
+                .unwrap();
+            requested_schema.property_order =
+                Some(["name", "email", "age"].map(String::from).to_vec());
+
+            let params = ElicitRequestParams::FormElicitationParams {
+                meta: None,
+                message: "Who are you?".into(),
+                requested_schema,
+            };
+            let mut lines = BufReader::new(client_stream).lines();
+            let sent = tokio::select! {
+                response = server.peer().create_elicitation(params) => {
+                    panic!("nobody answers the request: {response:?}")
+                }
+                line = lines.next_line() => line?.expect("the server sends the request"),
+            };
+
+            let position = |property: &str| sent.find(&format!("\"{property}\":{{")).unwrap();
+            assert!(
+                position("name") < position("email") && position("email") < position("age"),
+                "expected the properties in the order name, email, age: {sent}"
+            );
+            anyhow::Ok(())
+        })
+        .await
+}
