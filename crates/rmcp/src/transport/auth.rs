@@ -1972,6 +1972,7 @@ impl AuthorizationManager {
             }
 
             self.configure_client_id(&stored.client_id)?;
+            *self.current_scopes.write().await = stored.granted_scopes;
             return Ok(true);
         }
         Ok(false)
@@ -9361,6 +9362,40 @@ mod tests {
         let credentials_kept = store.load().await.unwrap().is_some();
 
         assert_eq!((initialized, credentials_kept), (true, true));
+    }
+
+    #[tokio::test]
+    async fn initialize_from_store_restores_the_granted_scopes() {
+        let issuer = "https://auth.example.com";
+        let store = InMemoryCredentialStore::new();
+        store
+            .save(
+                StoredCredentials::new(
+                    "saved-client".to_string(),
+                    Some(make_token_response("saved-token", Some(3600))),
+                    vec!["read".to_string(), "profile".to_string()],
+                    Some(AuthorizationManager::now_epoch_secs()),
+                )
+                .with_issuer(Some(issuer.to_string())),
+            )
+            .await
+            .unwrap();
+        let mut manager = manager_with_metadata(Some(auth_server_metadata(Some(issuer)))).await;
+        manager.set_credential_store(store);
+
+        assert!(manager.initialize_from_store().await.unwrap());
+
+        assert_eq!(manager.get_current_scopes().await, ["read", "profile"]);
+        // SEP-2350: a step-up asks for the granted scopes as well as the new one.
+        let auth_url = manager.request_scope_upgrade("write").await.unwrap();
+        let scope = Url::parse(&auth_url)
+            .unwrap()
+            .query_pairs()
+            .find_map(|(key, value)| (key == "scope").then(|| value.into_owned()))
+            .expect("scope should be present");
+        let mut scopes: Vec<&str> = scope.split_whitespace().collect();
+        scopes.sort_unstable();
+        assert_eq!(scopes, ["profile", "read", "write"]);
     }
 
     #[rstest]
