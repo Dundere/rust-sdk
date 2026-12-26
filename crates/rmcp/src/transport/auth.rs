@@ -4385,10 +4385,7 @@ impl AuthorizationManager {
 
         debug!("client credentials token result: {:?}", token_result);
 
-        let granted_scopes: Vec<String> = token_result
-            .scopes()
-            .map(|scopes| scopes.iter().map(|s| s.to_string()).collect())
-            .unwrap_or_default();
+        let granted_scopes = Self::client_credentials_grant(config, &token_result);
 
         *self.current_scopes.write().await = granted_scopes.clone();
 
@@ -4403,6 +4400,18 @@ impl AuthorizationManager {
         self.credential_store.save(stored).await?;
 
         Ok(token_result)
+    }
+
+    /// The scopes granted by a client credentials token. As in the other flows, an
+    /// omitted `scope` means the grant equals the request (RFC 6749 §5.1).
+    fn client_credentials_grant(
+        config: &ClientCredentialsConfig,
+        token_result: &OAuthTokenResponse,
+    ) -> Vec<String> {
+        let response_scopes = token_result
+            .scopes()
+            .map(|scopes| scopes.iter().map(|s| s.to_string()).collect());
+        Self::resolve_granted_scopes(response_scopes, config.scopes(), &[])
     }
 
     /// Exchange client credentials using a JWT assertion (RFC 7523).
@@ -4508,10 +4517,7 @@ impl AuthorizationManager {
 
         debug!("client credentials JWT token result: {:?}", token_result);
 
-        let granted_scopes: Vec<String> = token_result
-            .scopes()
-            .map(|scopes| scopes.iter().map(|s| s.to_string()).collect())
-            .unwrap_or_default();
+        let granted_scopes = Self::client_credentials_grant(config, &token_result);
 
         *self.current_scopes.write().await = granted_scopes.clone();
 
@@ -12412,6 +12418,48 @@ mod tests {
             saved.issuer.as_deref(),
             Some("https://auth.example.com/token")
         );
+    }
+
+    #[rstest]
+    #[case::scope_omitted(None, &["read", "profile"], "read profile write")]
+    #[case::scope_narrowed(Some("read"), &["read"], "read write")]
+    #[tokio::test]
+    async fn client_credentials_exchange_records_the_granted_scopes(
+        #[case] response_scope: Option<&str>,
+        #[case] granted: &[&str],
+        #[case] step_up: &str,
+    ) {
+        let mut response = serde_json::json!({
+            "access_token": "m2m-token",
+            "token_type": "Bearer",
+            "expires_in": 3600
+        });
+        if let Some(scope) = response_scope {
+            response["scope"] = scope.into();
+        }
+        let client = RecordingOAuthHttpClient::with_responses(vec![http_response(200, response)]);
+        let mut manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(client),
+        )
+        .await
+        .unwrap();
+        manager.set_metadata(auth_server_metadata(Some("https://auth.example.com")));
+        let config = super::ClientCredentialsConfig::ClientSecret {
+            client_id: "m2m-client".to_string(),
+            client_secret: "test-secret".to_string(),
+            scopes: vec!["read".to_string(), "profile".to_string()],
+            resource: Some("https://mcp.example.com/mcp".to_string()),
+        };
+        manager.configure_client_credentials(&config).unwrap();
+
+        manager.exchange_client_credentials(&config).await.unwrap();
+
+        assert_eq!(manager.get_current_scopes().await, granted);
+        let saved = manager.credential_store.load().await.unwrap().unwrap();
+        assert_eq!(saved.granted_scopes, granted);
+        // a step-up asks for the scopes granted here as well as the new one
+        assert_eq!(manager.select_scopes(Some("write"), &[]).join(" "), step_up);
     }
 
     #[tokio::test]
