@@ -5,7 +5,10 @@ mod common;
 use std::time::Duration;
 
 use common::handlers::{TestClientHandler, TestServer};
-use rmcp::{ServiceExt, service::QuitReason};
+use rmcp::{
+    ServiceError, ServiceExt,
+    service::{QuitReason, RunningService, Service, ServiceRole},
+};
 
 /// Test that close() properly shuts down the connection
 #[tokio::test]
@@ -125,4 +128,54 @@ async fn test_drop_without_close() -> anyhow::Result<()> {
     // Wait for server to finish (it should detect the closure)
     server_handle.await??;
     Ok(())
+}
+
+/// Wait for a service to report that it is closed, without closing it from this side
+async fn wait_until_closed<R: ServiceRole, S: Service<R>>(
+    service: &RunningService<R, S>,
+) -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !service.is_closed() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("is_closed() is still false after the peer disconnected"))
+}
+
+/// Test that is_closed() notices when the server ends the connection
+#[tokio::test]
+async fn test_client_is_closed_after_server_disconnects() -> anyhow::Result<()> {
+    let (server_transport, client_transport) = tokio::io::duplex(4096);
+    let server = tokio::spawn(TestServer::new().serve(server_transport));
+    let client = TestClientHandler::new(true, true)
+        .serve(client_transport)
+        .await?;
+    let server = server.await??;
+    assert!(!client.is_closed());
+
+    server.cancel().await?;
+
+    wait_until_closed(&client).await?;
+    assert!(matches!(
+        client.list_all_tools().await,
+        Err(ServiceError::TransportClosed)
+    ));
+    Ok(())
+}
+
+/// Test that is_closed() notices when the client ends the connection
+#[tokio::test]
+async fn test_server_is_closed_after_client_disconnects() -> anyhow::Result<()> {
+    let (server_transport, client_transport) = tokio::io::duplex(4096);
+    let server = tokio::spawn(TestServer::new().serve(server_transport));
+    let client = TestClientHandler::new(true, true)
+        .serve(client_transport)
+        .await?;
+    let server = server.await??;
+    assert!(!server.is_closed());
+
+    client.cancel().await?;
+
+    wait_until_closed(&server).await
 }

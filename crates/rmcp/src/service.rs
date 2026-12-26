@@ -1516,10 +1516,13 @@ impl<R: ServiceRole, S: Service<R>> RunningService<R, S> {
         RunningServiceCancellationToken(self.cancellation_token.clone())
     }
 
-    /// Returns true if the service has been closed or cancelled.
+    /// Returns true if the service has been closed or cancelled, or if the
+    /// connection has ended, for example because the peer disconnected.
     #[inline]
     pub fn is_closed(&self) -> bool {
-        self.handle.is_none() || self.cancellation_token.is_cancelled()
+        self.handle.is_none()
+            || self.cancellation_token.is_cancelled()
+            || self.peer.is_transport_closed()
     }
 
     /// Wait for the service to complete.
