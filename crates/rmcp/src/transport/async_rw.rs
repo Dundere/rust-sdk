@@ -17,7 +17,7 @@ use tokio_util::{
 
 use super::{IntoTransport, Transport};
 use crate::{
-    model::{ErrorData, RequestId},
+    model::{ErrorData, JsonObject, JsonRpcError, JsonRpcMessage, JsonRpcVersion2_0, RequestId},
     service::{RxJsonRpcMessage, ServiceRole, TxJsonRpcMessage},
 };
 
@@ -310,6 +310,37 @@ fn oversized_message_from_prefix(prefix: &[u8]) -> Option<OversizedMessage> {
         Some(OversizedMessage::Response(id))
     } else {
         None
+    }
+}
+
+/// What valid JSON that is not a valid message was meant to be.
+enum MalformedMessage {
+    /// A request; reply with `-32600 Invalid request` and this `id`.
+    Request(RequestId),
+    /// A response; surface this error to the local caller waiting for it,
+    /// without writing back to the peer.
+    Response(JsonRpcError),
+}
+
+/// Identify a malformed message, unless it has no usable `id` or could be
+/// either a request or a response.
+fn identify_malformed_message(json: &[u8]) -> Option<MalformedMessage> {
+    let mut fields: JsonObject = serde_json::from_slice(json).ok()?;
+    let id = serde_json::from_value(fields.remove("id")?).ok()?;
+    let is_request = fields.contains_key("method");
+    let is_response = fields.contains_key("result") || fields.contains_key("error");
+    match (is_request, is_response) {
+        (true, false) => Some(MalformedMessage::Request(id)),
+        (false, true) => {
+            // Pass on what the peer sent as `error`, so that the caller can see it.
+            let data = fields.remove("error").filter(|error| !error.is_null());
+            Some(MalformedMessage::Response(JsonRpcError {
+                jsonrpc: JsonRpcVersion2_0,
+                id: Some(id),
+                error: ErrorData::internal_error("Received a malformed response", data),
+            }))
+        }
+        _ => None,
     }
 }
 
@@ -766,7 +797,7 @@ where
             // (borrowing `line_buf`), then clear the buffer, keeping up to
             // `MAX_RETAINED_BUFFER_CAPACITY` for the next read, before handling
             // the parse result.
-            let parsed = {
+            let (parsed, malformed) = {
                 let line = without_carriage_return(
                     self.line_buf.strip_suffix(b"\n").unwrap_or(&self.line_buf),
                 );
@@ -774,7 +805,15 @@ where
                     self.line_buf.clear();
                     continue;
                 }
-                try_parse_with_compatibility::<RxJsonRpcMessage<Role>>(line, "receive")
+                let parsed =
+                    try_parse_with_compatibility::<RxJsonRpcMessage<Role>>(line, "receive");
+                let malformed = match parsed {
+                    Ok(_) => None,
+                    Err(_) => identify_malformed_message(
+                        line.strip_prefix(UTF8_BOM.as_slice()).unwrap_or(line),
+                    ),
+                };
+                (parsed, malformed)
             };
             self.line_buf.clear();
             self.line_buf.shrink_to(MAX_RETAINED_BUFFER_CAPACITY);
@@ -796,7 +835,14 @@ where
                             // real protocol error rather than unparsable input, so surface it with
                             // an Invalid Request response instead of silently dropping it.
                             tracing::debug!("Protocol error on incoming message: {e}");
-                            self.pending_error_response = Some(PendingErrorResponse::Queue(None));
+                            let id = match malformed {
+                                Some(MalformedMessage::Response(error)) => {
+                                    return Some(JsonRpcMessage::Error(error));
+                                }
+                                Some(MalformedMessage::Request(id)) => Some(id),
+                                None => None,
+                            };
+                            self.pending_error_response = Some(PendingErrorResponse::Queue(id));
                         }
                     }
                 }
@@ -1507,6 +1553,87 @@ mod test {
                 "error": {"code": -32600, "message": "Invalid request"},
             }),
         );
+    }
+
+    #[cfg(feature = "server")]
+    #[rstest::rstest]
+    #[case::array_params(
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":[1]}"#,
+        Some(7)
+    )]
+    #[case::missing_version(r#"{"id":7,"method":"ping"}"#, Some(7))]
+    #[case::wrong_version(r#"{"jsonrpc":"1.0","id":7,"method":"ping"}"#, Some(7))]
+    #[case::unusable_id(r#"{"jsonrpc":"2.0","id":1.5,"method":"ping"}"#, None)]
+    #[case::neither_request_nor_response(r#"{"jsonrpc":"2.0","id":7}"#, None)]
+    #[tokio::test]
+    async fn receive_replies_to_malformed_request_with_its_id(
+        #[case] line: &str,
+        #[case] expected_id: Option<i64>,
+    ) {
+        use tokio::io::AsyncReadExt;
+
+        use crate::{RoleServer, transport::Transport};
+
+        let input = format!("{line}\n{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}}\n");
+        let (writer, mut peer) = tokio::io::duplex(4096);
+        let mut transport = AsyncRwTransport::<RoleServer, _, _>::new(input.as_bytes(), writer);
+
+        let received = transport.receive().await.expect("the next request");
+        assert_eq!(serde_json::to_value(&received).unwrap()["id"], 1);
+
+        drop(transport);
+        let mut reply = String::new();
+        peer.read_to_string(&mut reply).await.unwrap();
+        let mut expected = serde_json::json!({
+            "jsonrpc": "2.0",
+            "error": {"code": -32600, "message": "Invalid request"},
+        });
+        if let Some(id) = expected_id {
+            expected["id"] = id.into();
+        }
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&reply).unwrap(),
+            expected
+        );
+    }
+
+    #[cfg(feature = "client")]
+    #[rstest::rstest]
+    #[case::string_error(r#"{"jsonrpc":"2.0","id":7,"error":"boom"}"#, r#""boom""#)]
+    #[case::missing_message(r#"{"jsonrpc":"2.0","id":7,"error":{"code":1}}"#, r#"{"code":1}"#)]
+    #[case::string_code(
+        r#"{"jsonrpc":"2.0","id":7,"error":{"code":"E","message":"m"}}"#,
+        r#"{"code":"E","message":"m"}"#
+    )]
+    #[case::null_error_beside_result(
+        r#"{"jsonrpc":"2.0","id":7,"result":{},"error":null}"#,
+        "null"
+    )]
+    #[case::missing_version(r#"{"id":7,"result":{}}"#, "null")]
+    #[tokio::test]
+    async fn receive_reports_malformed_response_to_the_waiting_request(
+        #[case] line: &str,
+        #[case] expected_data: serde_json::Value,
+    ) {
+        use tokio::io::AsyncReadExt;
+
+        use crate::{RoleClient, transport::Transport};
+
+        let input = format!("{line}\n");
+        let (writer, mut peer) = tokio::io::duplex(4096);
+        let mut transport = AsyncRwTransport::<RoleClient, _, _>::new(input.as_bytes(), writer);
+
+        let received = transport.receive().await.expect("a local error response");
+        let received = serde_json::to_value(&received).unwrap();
+        assert_eq!(received["id"], 7);
+        assert_eq!(received["error"]["code"], -32603);
+        assert_eq!(received["error"]["data"], expected_data);
+
+        // A response must not be answered.
+        drop(transport);
+        let mut reply = String::new();
+        peer.read_to_string(&mut reply).await.unwrap();
+        assert_eq!(reply, "");
     }
 
     #[cfg(feature = "server")]
