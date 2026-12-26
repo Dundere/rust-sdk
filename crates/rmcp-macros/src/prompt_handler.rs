@@ -35,7 +35,7 @@ pub fn prompt_handler(attr: TokenStream, input: TokenStream) -> syn::Result<Toke
             &self,
             request: rmcp::model::GetPromptRequestParams,
             context: rmcp::service::RequestContext<rmcp::RoleServer>,
-        ) -> Result<rmcp::model::GetPromptResponse, rmcp::ErrorData> {
+        ) -> ::std::result::Result<rmcp::model::GetPromptResponse, rmcp::ErrorData> {
             let prompt_context = rmcp::handler::server::prompt::PromptContext::from_request(
                 self,
                 request,
@@ -57,7 +57,7 @@ pub fn prompt_handler(attr: TokenStream, input: TokenStream) -> syn::Result<Toke
             &self,
             request: Option<rmcp::model::PaginatedRequestParams>,
             context: rmcp::service::RequestContext<rmcp::RoleServer>,
-        ) -> Result<rmcp::model::ListPromptsResult, rmcp::ErrorData> {
+        ) -> ::std::result::Result<rmcp::model::ListPromptsResult, rmcp::ErrorData> {
                 rmcp::handler::server::common::reject_cursor(request.as_ref())?;
             let prompts = #router_expr.list_all();
             let supports_cache_hints = context.protocol_version().is_some_and(|version| {

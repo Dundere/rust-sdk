@@ -936,3 +936,28 @@ async fn test_direct_service_tools_call_rejects_explicit_null_arguments_with_inv
 
     assert_null_arguments_rejected(DirectService).await
 }
+
+/// A server in a module with its own one-parameter `Result`.
+mod one_parameter_result {
+    use rmcp::{ServerHandler, tool, tool_handler, tool_router};
+
+    type Result<T> = std::result::Result<T, String>;
+
+    pub struct Server;
+
+    #[tool_router]
+    impl Server {
+        #[tool]
+        async fn ping(&self) -> Result<String> {
+            Ok("pong".to_string())
+        }
+    }
+
+    #[tool_handler]
+    impl ServerHandler for Server {}
+}
+
+#[test]
+fn test_tool_handler_ignores_result_alias_in_scope() {
+    assert!(one_parameter_result::Server.get_tool("ping").is_some());
+}

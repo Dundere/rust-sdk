@@ -572,3 +572,33 @@ async fn test_prompt_handler_keeps_hand_written_get_prompt() -> anyhow::Result<(
     server_handle.await??;
     Ok(())
 }
+
+/// A server in a module with its own one-parameter `Result`.
+mod one_parameter_result {
+    use rmcp::{
+        ErrorData, ServerHandler,
+        model::{PromptMessage, Role},
+        prompt, prompt_handler, prompt_router,
+    };
+
+    type Result<T> = std::result::Result<T, ErrorData>;
+
+    pub struct Server;
+
+    #[prompt_router]
+    impl Server {
+        #[prompt]
+        async fn greeting(&self) -> Result<Vec<PromptMessage>> {
+            Ok(vec![PromptMessage::new_text(Role::User, "hello")])
+        }
+    }
+
+    #[prompt_handler]
+    impl ServerHandler for Server {}
+}
+
+#[test]
+fn test_prompt_handler_ignores_result_alias_in_scope() {
+    let info = one_parameter_result::Server.get_info();
+    assert!(info.capabilities.prompts.is_some());
+}

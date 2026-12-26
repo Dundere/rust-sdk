@@ -47,7 +47,7 @@ pub fn tool_handler(attr: TokenStream, input: TokenStream) -> syn::Result<TokenS
                 &self,
                 request: rmcp::model::CallToolRequestParams,
                 context: rmcp::service::RequestContext<rmcp::RoleServer>,
-            ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+            ) -> ::std::result::Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
                 let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
                 #router.call(tcc).await
             }
@@ -67,7 +67,7 @@ pub fn tool_handler(attr: TokenStream, input: TokenStream) -> syn::Result<TokenS
                 &self,
                 request: Option<rmcp::model::PaginatedRequestParams>,
                 context: rmcp::service::RequestContext<rmcp::RoleServer>,
-            ) -> Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {
+            ) -> ::std::result::Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {
                     rmcp::handler::server::common::reject_cursor(request.as_ref())?;
                 let supports_cache_hints = context.protocol_version().is_some_and(|version| {
                     version >= rmcp::model::ProtocolVersion::V_2026_07_28
